@@ -38,7 +38,9 @@ const files = {
 
 <script>
   import * as pdfjsLib from 'pdfjs-dist';
+  import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
   import workerSrc from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+  import 'pdfjs-dist/web/pdf_viewer.css';
 
   pdfjsLib.GlobalWorkerOptions.workerSrc = workerSrc;
 
@@ -55,8 +57,8 @@ const files = {
   const MAX_ZOOM = 3;
   const STEP = 0.2;
 
-  let pdfDoc: any = null;
-  let loadingTask: { destroy: () => Promise<void> } | null = null;
+  let pdfDoc: PDFDocumentProxy | null = null;
+  let loadingTask: PDFDocumentLoadingTask | null = null;
   let zoom = 1;
   let renderId = 0;
   let lastWidth = 0;
@@ -82,21 +84,65 @@ const files = {
       const base = page.getViewport({ scale: 1 });
       const viewport = page.getViewport({ scale: (fitWidth / base.width) * zoom });
 
+      const pageEl = document.createElement('div');
+      pageEl.className = 'page';
+      pageEl.style.width = `${Math.floor(viewport.width)}px`;
+      pageEl.style.height = `${Math.floor(viewport.height)}px`;
+      pageEl.style.setProperty('--scale-factor', String(viewport.scale));
+      pageEl.style.setProperty('--user-unit', '1');
+      pageEl.style.setProperty('--total-scale-factor', String(viewport.scale));
+      viewer.appendChild(pageEl);
+
+      // 1) الصورة (canvas)
       const canvas = document.createElement('canvas');
       canvas.width = Math.floor(viewport.width * dpr);
       canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${Math.floor(viewport.width)}px`;
-      canvas.style.height = `${Math.floor(viewport.height)}px`;
-      viewer.appendChild(canvas);
+      canvas.style.width = '100%';
+      canvas.style.height = '100%';
+      pageEl.appendChild(canvas);
 
       const context = canvas.getContext('2d')!;
       context.direction = 'ltr';
       await page.render({
-        canvasContext: context,
+        canvas,
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
       }).promise;
       if (id !== renderId) return;
+
+      // 2) طبقة النص (تحديد + نسخ + بحث)
+      const textDiv = document.createElement('div');
+      textDiv.className = 'textLayer';
+      pageEl.appendChild(textDiv);
+      await new pdfjsLib.TextLayer({
+        textContentSource: page.streamTextContent(),
+        container: textDiv,
+        viewport,
+      }).render();
+      if (id !== renderId) return;
+
+      // 3) طبقة الروابط (قابلة للضغط)
+      const linkDiv = document.createElement('div');
+      linkDiv.className = 'linkLayer';
+      pageEl.appendChild(linkDiv);
+      const annotations = await page.getAnnotations({ intent: 'display' });
+      for (const a of annotations) {
+        if (a.subtype !== 'Link' || !a.url) continue;
+        let url: URL;
+        try { url = new URL(a.url); } catch { continue; }
+        if (!['http:', 'https:', 'mailto:', 'tel:'].includes(url.protocol)) continue;
+        const [x1, y1] = viewport.convertToViewportPoint(a.rect[0], a.rect[1]);
+        const [x2, y2] = viewport.convertToViewportPoint(a.rect[2], a.rect[3]);
+        const link = document.createElement('a');
+        link.href = url.href;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        link.style.left = `${Math.min(x1, x2)}px`;
+        link.style.top = `${Math.min(y1, y2)}px`;
+        link.style.width = `${Math.abs(x2 - x1)}px`;
+        link.style.height = `${Math.abs(y2 - y1)}px`;
+        linkDiv.appendChild(link);
+      }
     }
     zoomLabel.textContent = `${Math.round(zoom * 100)}%`;
   }
@@ -108,8 +154,19 @@ const files = {
   }
 
   async function load(file: string, lang: string) {
-    langButtons.forEach((b) => b.classList.toggle('active', b.dataset.lang === lang));
+    langButtons.forEach((b) => {
+      const on = b.dataset.lang === lang;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-pressed', String(on));
+    });
+    // لغة المحتوى فقط: لا نغيّر lang/dir للصفحة، فالواجهة تبقى بلغة الموقع
+    viewer.lang = lang;
     downloadLink.href = file;
+    const url = new URL(window.location.href);
+    if (lang === defaultLang) url.searchParams.delete('cv');
+    else url.searchParams.set('cv', lang);
+    url.searchParams.delete('lang');
+    history.replaceState(null, '', url);
     setStatus(loadingText);
     viewer.replaceChildren();
     try {
@@ -150,13 +207,13 @@ const files = {
     if (viewer.clientWidth !== lastWidth) scheduleRender();
   });
 
-  const requestedLang = new URLSearchParams(window.location.search).get('lang');
-  const htmlLang = requestedLang === 'fr' || requestedLang === 'ar'
-    ? requestedLang
-    : document.documentElement.lang.slice(0, 2).toLowerCase();
-  document.documentElement.lang = htmlLang;
-  document.documentElement.dir = htmlLang === 'ar' ? 'rtl' : 'ltr';
-  const start = langButtons.find((b) => b.dataset.lang === (requestedLang ?? defaultLang)) ?? langButtons[0];
+  // ?cv=en|fr|ar يحدد ملف السيرة فقط (و ?lang= القديم يُقبل للتوافق)
+  const params = new URLSearchParams(window.location.search);
+  const requested = params.get('cv') ?? params.get('lang');
+  const start =
+    langButtons.find((b) => b.dataset.lang === requested) ??
+    langButtons.find((b) => b.dataset.lang === defaultLang) ??
+    langButtons[0];
   load(start.dataset.file!, start.dataset.lang!);
 </script>
 
@@ -219,11 +276,29 @@ const files = {
     background: rgba(128, 128, 128, 0.12);
     direction: ltr;
   }
-  .viewer :global(canvas) {
-    display: block;
-    max-width: none;
+  .viewer :global(.page) {
+    position: relative;
     margin: 0 auto 12px;
     background: #fff;
     direction: ltr;
+  }
+  .viewer :global(.page canvas) {
+    display: block;
+    max-width: none;
+  }
+  .viewer :global(.linkLayer) {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+  }
+  .viewer :global(.linkLayer a) {
+    position: absolute;
+    display: block;
+    cursor: pointer;
+  }
+  .viewer :global(.linkLayer a:hover),
+  .viewer :global(.linkLayer a:focus-visible) {
+    background: rgba(0, 100, 255, 0.12);
+    outline: 1px solid rgba(0, 100, 255, 0.5);
   }
 </style>

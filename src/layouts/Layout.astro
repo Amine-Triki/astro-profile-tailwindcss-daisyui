@@ -78,30 +78,12 @@ const absoluteCanonical = new URL(canonical, siteUrl).href;
     </div>
     <Footer />
     <!-- Register Service Worker -->
-    <!-- Register Service Worker -->
     <script>
       if ("serviceWorker" in navigator) {
         window.addEventListener("load", () => {
-          // حذف Service Workers القديمة
-          navigator.serviceWorker.getRegistrations().then((registrations) => {
-            registrations.forEach((reg) => reg.unregister());
+          navigator.serviceWorker.register("/sw.js").catch((error) => {
+            console.error("Service worker registration failed:", error);
           });
-
-          // مسح الـ cache القديم
-          caches.keys().then((names) => {
-            names.forEach((name) => caches.delete(name));
-          });
-
-          // تسجيل Service Worker الجديد
-          setTimeout(() => {
-            navigator.serviceWorker
-              .register("/sw.js")
-              .then((reg) => {
-                console.log("✅ SW registered");
-                reg.update(); // تحديث فوري
-              })
-              .catch((err) => console.log("❌ SW failed:", err));
-          }, 100);
         });
       }
     </script>
